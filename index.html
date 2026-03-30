@@ -603,6 +603,7 @@ tbody tr:hover td { background: var(--bg3); }
 
   <div class="sb-footer">
     <div class="sb-ccl">CCL: <span id="sb-ccl-val">—</span> ARS</div>
+    <button class="sb-footer-btn" onclick="showApiKeyPrompt()">🔑 API Key Finnhub</button>
     <button class="sb-footer-btn" onclick="backupData()">💾 Backup JSON</button>
     <label>
       <input type="file" id="restore-input" accept=".json" style="display:none" onchange="restoreData(event)">
@@ -1417,11 +1418,12 @@ tbody tr:hover td { background: var(--bg3); }
 'use strict';
 
 // ═══════════════════════════════════════════════════════════
-// CONFIG — Yahoo Finance via corsproxy.io (funciona desde HTTPS)
+// CONFIG — Finnhub API
+// CORS nativo — funciona directo desde el browser sin proxy
+// Key gratuita en: https://finnhub.io/register
 // ═══════════════════════════════════════════════════════════
-const PROXY = 'https://api.allorigins.win/get?url=';
-// FMP key guardada pero no usada para quotes (plan free no incluye SPY, ACWI, etc.)
-const FMP_KEY = '8xSvwEBH0WfcUA5cKBFPdztXQOBgatL2';
+let FINNHUB_KEY = localStorage.getItem('finnhub_key') || '';
+const FINNHUB_BASE = 'https://finnhub.io/api/v1';
 
 // ═══════════════════════════════════════════════════════════
 // CEDEAR RATIOS (fuente: BYMA / Banco Comafi 2025)
@@ -1572,55 +1574,76 @@ function onPageLoad(pageId) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// PRICE FETCHING (FMP API — WORKS FROM BROWSER WITH HTTPS)
+// PRICE FETCHING — Finnhub API
+// CORS nativo: funciona directo desde el browser, sin proxy
+// 60 llamadas/minuto gratis. Key gratuita: finnhub.io/register
 // ═══════════════════════════════════════════════════════════
-// Fetch a single ticker from Yahoo Finance via proxy
-// Works from GitHub Pages (HTTPS). Does NOT work from file://
-async function fetchYahooPrice(ticker) {
-  const yahooTicker = TICKER_MAP[ticker] || ticker;
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?interval=1d&range=2d`;
+
+// Finnhub usa símbolos distintos para crypto y forex
+function toFinnhubSymbol(ticker) {
+  const map = {
+    BTC: 'BINANCE:BTCUSDT', ETH: 'BINANCE:ETHUSDT',
+    BRKB: 'BRK.B', 'BRK-B': 'BRK.B',
+  };
+  return map[ticker] || ticker;
+}
+
+async function fetchFinnhubPrice(ticker) {
+  if (!FINNHUB_KEY) return null;
+  const sym = toFinnhubSymbol(ticker);
   try {
-    const res = await fetch(PROXY + encodeURIComponent(url));
+    const res = await fetch(`${FINNHUB_BASE}/quote?symbol=${encodeURIComponent(sym)}&token=${FINNHUB_KEY}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const wrapper = await res.json();
-    // allorigins wraps response in { contents: "..." }
-    const json = typeof wrapper.contents === 'string' ? JSON.parse(wrapper.contents) : wrapper;
-    const meta = json?.chart?.result?.[0]?.meta;
-    if (!meta) throw new Error('No data');
-    const price = meta.regularMarketPrice;
-    const prev  = meta.chartPreviousClose || meta.previousClose || price;
-    const changePct = prev ? ((price - prev) / prev * 100) : 0;
-    return { price, changePct, change: price - prev };
+    const d = await res.json();
+    if (!d.c || d.c === 0) throw new Error('No price data');
+    const changePct = d.pc > 0 ? ((d.c - d.pc) / d.pc * 100) : 0;
+    return { price: d.c, changePct, change: d.c - d.pc, high: d.h, low: d.l, open: d.o };
   } catch(e) {
-    console.warn(`Yahoo price failed for ${ticker}:`, e.message);
+    console.warn(`Finnhub price failed for ${ticker}:`, e.message);
     return null;
   }
 }
 
-// Fetch multiple tickers sequentially (Yahoo doesn't support batch)
+// Fetch CCL via Finnhub forex
+async function fetchFinnhubCCL() {
+  if (!FINNHUB_KEY) return null;
+  try {
+    const res = await fetch(`${FINNHUB_BASE}/quote?symbol=OANDA:USD_ARS&token=${FINNHUB_KEY}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    if (!d.c || d.c === 0) throw new Error('No data');
+    return Math.round(d.c);
+  } catch(e) {
+    console.warn('CCL fetch failed:', e.message);
+    return null;
+  }
+}
+
 async function fetchPriceBatch(tickers) {
   const result = {};
-  // Fetch in parallel groups of 3 to avoid rate limiting
-  const chunks = [];
-  for (let i = 0; i < tickers.length; i += 3) chunks.push(tickers.slice(i, i+3));
-  for (const chunk of chunks) {
-    const results = await Promise.allSettled(chunk.map(async t => {
-      const data = await fetchYahooPrice(t);
-      return { ticker: t, data };
-    }));
-    results.forEach(r => {
-      if (r.status === 'fulfilled' && r.value.data) {
-        result[r.value.ticker] = r.value.data;
-      }
-    });
-    // Small delay between chunks to be polite
-    if (chunks.length > 1) await new Promise(r => setTimeout(r, 300));
-  }
+  // Fetch en paralelo, Finnhub soporta hasta 60/min gratis
+  const promises = tickers.map(async t => {
+    const data = await fetchFinnhubPrice(t);
+    return { ticker: t, data };
+  });
+  const results = await Promise.allSettled(promises);
+  results.forEach(r => {
+    if (r.status === 'fulfilled' && r.value.data) {
+      result[r.value.ticker] = r.value.data;
+    }
+  });
   return result;
 }
 
 async function refreshPrices() {
   const tsEl = document.getElementById('dash-update-ts');
+
+  if (!FINNHUB_KEY) {
+    if (tsEl) tsEl.textContent = 'Configurá tu API key';
+    showApiKeyPrompt();
+    return;
+  }
+
   if (tsEl) tsEl.textContent = 'Actualizando precios...';
 
   const allAssets = [
@@ -1633,10 +1656,10 @@ async function refreshPrices() {
   const prices = await fetchPriceBatch(tickers);
   Object.assign(STATE.prices, prices);
 
-  // CCL via ARSUSD Yahoo
-  const arsData = await fetchYahooPrice('ARSUSD=X');
-  if (arsData && arsData.price > 0) {
-    STATE.ccl = Math.round(1 / arsData.price);
+  // CCL via Finnhub forex
+  const cclData = await fetchFinnhubCCL();
+  if (cclData) {
+    STATE.ccl = cclData;
     const cclEl = document.getElementById('sb-ccl-val');
     if (cclEl) cclEl.textContent = STATE.ccl.toLocaleString('es-AR');
   }
@@ -1923,19 +1946,22 @@ async function fetchFearGreed() {
 async function fetchCCLWidget() {
   const el = document.getElementById('widget-usd');
   if (!el) return;
+  if (!FINNHUB_KEY) {
+    el.innerHTML = `<div style="font-size:12px;color:var(--yw)">Configurá tu API key de Finnhub para ver el CCL en vivo.</div>`;
+    return;
+  }
   try {
-    const data = await fetchYahooPrice('ARSUSD=X');
-    if (data && data.price > 0) {
-      const ccl = Math.round(1 / data.price);
+    const ccl = await fetchFinnhubCCL();
+    if (ccl) {
       STATE.ccl = ccl;
       const cclEl = document.getElementById('sb-ccl-val');
       if (cclEl) cclEl.textContent = ccl.toLocaleString('es-AR');
       el.innerHTML = `
         <div style="font-family:var(--mono);font-size:28px;font-weight:700;color:var(--yw)">$${ccl.toLocaleString('es-AR')}</div>
-        <div style="font-size:12px;color:var(--tx2);margin-top:4px">ARS por USD · Yahoo Finance</div>
+        <div style="font-size:12px;color:var(--tx2);margin-top:4px">ARS por USD · Finnhub OANDA</div>
         <div style="font-size:10px;color:var(--tx3);margin-top:2px;font-family:var(--mono)">Actualizado ${new Date().toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'})}</div>`;
     } else {
-      el.innerHTML = `<div style="font-family:var(--mono);font-size:20px;color:var(--yw)">$${STATE.ccl.toLocaleString('es-AR')}</div><div style="font-size:11px;color:var(--tx3)">Último dato conocido</div>`;
+      el.innerHTML = `<div style="font-family:var(--mono);font-size:20px;color:var(--yw)">$${STATE.ccl.toLocaleString('es-AR')}</div><div style="font-size:11px;color:var(--tx3)">Último dato · podría no ser exacto</div>`;
     }
   } catch {
     el.innerHTML = '<div class="empty" style="padding:12px">Sin datos CCL</div>';
@@ -3065,8 +3091,50 @@ function runAllCalcs() {
 }
 
 // ═══════════════════════════════════════════════════════════
-// BACKUP & RESTORE
+// API KEY SETUP
 // ═══════════════════════════════════════════════════════════
+function showApiKeyPrompt() {
+  const existing = document.getElementById('api-key-banner');
+  if (existing) return;
+  const banner = document.createElement('div');
+  banner.id = 'api-key-banner';
+  banner.style.cssText = `
+    position:fixed; bottom:16px; right:16px; z-index:500;
+    background:var(--bg2); border:1px solid var(--ac);
+    border-radius:var(--r2); padding:16px; max-width:340px;
+    box-shadow: 0 8px 32px rgba(0,0,0,.5);
+  `;
+  banner.innerHTML = `
+    <div style="font-weight:600;margin-bottom:6px;font-size:13px">⚡ Configurá precios en vivo</div>
+    <div style="font-size:12px;color:var(--tx2);margin-bottom:10px">
+      Necesitás una API key gratuita de Finnhub.<br>
+      <a href="https://finnhub.io/register" target="_blank" style="color:var(--ac2)">Registrate gratis en finnhub.io →</a>
+      (30 segundos, no requiere tarjeta)
+    </div>
+    <div style="display:flex;gap:8px">
+      <input id="api-key-input" class="form-input" placeholder="Pegá tu API key aquí" style="font-size:12px">
+      <button class="btn btn-primary" style="font-size:12px;white-space:nowrap" onclick="saveApiKey()">Guardar</button>
+    </div>`;
+  document.body.appendChild(banner);
+}
+
+function saveApiKey() {
+  const key = document.getElementById('api-key-input')?.value.trim();
+  if (!key) return;
+  FINNHUB_KEY = key;
+  localStorage.setItem('finnhub_key', key);
+  const banner = document.getElementById('api-key-banner');
+  if (banner) banner.remove();
+  refreshPrices();
+}
+
+function clearApiKey() {
+  FINNHUB_KEY = '';
+  localStorage.removeItem('finnhub_key');
+  alert('API key eliminada. Configurá una nueva para ver precios en vivo.');
+}
+
+
 function backupData() {
   const backup = {
     version: 4,
@@ -3168,8 +3236,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // Render dashboard
   renderDashboard();
 
-  // Fetch prices in background
-  setTimeout(refreshPrices, 500);
+  // Fetch prices in background (or show setup if no key)
+  if (FINNHUB_KEY) {
+    setTimeout(refreshPrices, 500);
+  } else {
+    setTimeout(showApiKeyPrompt, 1000);
+  }
 
   // News alert tags
   renderNewsAlertTags();

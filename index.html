@@ -1417,10 +1417,11 @@ tbody tr:hover td { background: var(--bg3); }
 'use strict';
 
 // ═══════════════════════════════════════════════════════════
-// CONFIG
+// CONFIG — Yahoo Finance via corsproxy.io (funciona desde HTTPS)
 // ═══════════════════════════════════════════════════════════
+const PROXY = 'https://api.allorigins.win/get?url=';
+// FMP key guardada pero no usada para quotes (plan free no incluye SPY, ACWI, etc.)
 const FMP_KEY = '8xSvwEBH0WfcUA5cKBFPdztXQOBgatL2';
-const FMP_BASE = 'https://financialmodelingprep.com/api/v3';
 
 // ═══════════════════════════════════════════════════════════
 // CEDEAR RATIOS (fuente: BYMA / Banco Comafi 2025)
@@ -1439,10 +1440,16 @@ const CEDEAR_RATIOS = {
 };
 
 // FMP tickers for CEDEARs (mapping local name → FMP API name)
+// Maps internal ticker names → Yahoo Finance symbol format
 const TICKER_MAP = {
-  BRKB: 'BRK-B',
-  BTC:  'BTCUSD',
-  ETH:  'ETHUSD',
+  BRKB:   'BRK-B',
+  'BRK.B':'BRK-B',
+  BTC:    'BTC-USD',
+  ETH:    'ETH-USD',
+  BTCUSD: 'BTC-USD',
+  ETHUSD: 'ETH-USD',
+  SOLUSD: 'SOL-USD',
+  BNBUSD: 'BNB-USD',
 };
 
 // ═══════════════════════════════════════════════════════════
@@ -1567,42 +1574,55 @@ function onPageLoad(pageId) {
 // ═══════════════════════════════════════════════════════════
 // PRICE FETCHING (FMP API — WORKS FROM BROWSER WITH HTTPS)
 // ═══════════════════════════════════════════════════════════
-async function fetchFMPPrice(tickers) {
-  // tickers is array, join with comma
-  const sym = tickers.map(t => TICKER_MAP[t] || t).join(',');
+// Fetch a single ticker from Yahoo Finance via proxy
+// Works from GitHub Pages (HTTPS). Does NOT work from file://
+async function fetchYahooPrice(ticker) {
+  const yahooTicker = TICKER_MAP[ticker] || ticker;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooTicker)}?interval=1d&range=2d`;
   try {
-    const res = await fetch(`${FMP_BASE}/quote/${sym}?apikey=${FMP_KEY}`);
+    const res = await fetch(PROXY + encodeURIComponent(url));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (!Array.isArray(data)) throw new Error('Bad response');
-    const result = {};
-    data.forEach(item => {
-      // Store by original ticker AND FMP symbol
-      const origTicker = Object.entries(TICKER_MAP).find(([k,v]) => v === item.symbol)?.[0] || item.symbol;
-      const priceData = {
-        price:  item.price,
-        change: item.change,
-        changePct: item.changesPercentage,
-        volume: item.volume,
-        high:   item.dayHigh,
-        low:    item.dayLow,
-        open:   item.open,
-      };
-      result[item.symbol] = priceData;
-      result[origTicker]  = priceData;
-    });
-    return result;
+    const wrapper = await res.json();
+    // allorigins wraps response in { contents: "..." }
+    const json = typeof wrapper.contents === 'string' ? JSON.parse(wrapper.contents) : wrapper;
+    const meta = json?.chart?.result?.[0]?.meta;
+    if (!meta) throw new Error('No data');
+    const price = meta.regularMarketPrice;
+    const prev  = meta.chartPreviousClose || meta.previousClose || price;
+    const changePct = prev ? ((price - prev) / prev * 100) : 0;
+    return { price, changePct, change: price - prev };
   } catch(e) {
-    console.error('FMP fetch error:', e);
-    return {};
+    console.warn(`Yahoo price failed for ${ticker}:`, e.message);
+    return null;
   }
+}
+
+// Fetch multiple tickers sequentially (Yahoo doesn't support batch)
+async function fetchPriceBatch(tickers) {
+  const result = {};
+  // Fetch in parallel groups of 3 to avoid rate limiting
+  const chunks = [];
+  for (let i = 0; i < tickers.length; i += 3) chunks.push(tickers.slice(i, i+3));
+  for (const chunk of chunks) {
+    const results = await Promise.allSettled(chunk.map(async t => {
+      const data = await fetchYahooPrice(t);
+      return { ticker: t, data };
+    }));
+    results.forEach(r => {
+      if (r.status === 'fulfilled' && r.value.data) {
+        result[r.value.ticker] = r.value.data;
+      }
+    });
+    // Small delay between chunks to be polite
+    if (chunks.length > 1) await new Promise(r => setTimeout(r, 300));
+  }
+  return result;
 }
 
 async function refreshPrices() {
   const tsEl = document.getElementById('dash-update-ts');
-  if (tsEl) tsEl.textContent = 'Actualizando...';
+  if (tsEl) tsEl.textContent = 'Actualizando precios...';
 
-  // Collect all tickers we need
   const allAssets = [
     ...STATE.assets.jubilacion,
     ...STATE.assets.nenas,
@@ -1610,25 +1630,23 @@ async function refreshPrices() {
   ];
   const tickers = [...new Set(allAssets.map(a => a.ticker))];
 
-  // Fetch in one batch (FMP supports comma-separated)
-  const prices = await fetchFMPPrice(tickers);
+  const prices = await fetchPriceBatch(tickers);
   Object.assign(STATE.prices, prices);
 
-  // Also fetch ARS=X for CCL reference
-  const fxRes = await fetchFMPPrice(['ARSUSD']);
-  if (fxRes['ARSUSD'] && fxRes['ARSUSD'].price > 0) {
-    STATE.ccl = Math.round(1 / fxRes['ARSUSD'].price);
+  // CCL via ARSUSD Yahoo
+  const arsData = await fetchYahooPrice('ARSUSD=X');
+  if (arsData && arsData.price > 0) {
+    STATE.ccl = Math.round(1 / arsData.price);
+    const cclEl = document.getElementById('sb-ccl-val');
+    if (cclEl) cclEl.textContent = STATE.ccl.toLocaleString('es-AR');
   }
-  document.getElementById('sb-ccl-val').textContent = STATE.ccl.toLocaleString('es-AR');
 
   const ts = new Date().toLocaleTimeString('es-AR', { hour:'2-digit', minute:'2-digit' });
   if (tsEl) tsEl.textContent = `Actualizado ${ts}`;
-  document.getElementById('dash-update-ts').textContent = `Actualizado ${ts}`;
 
   saveHistorySnapshot();
   renderDashboard();
 
-  // Re-render active portfolio page if open
   if (document.getElementById('page-jubilacion').classList.contains('active')) renderPortfolio('jubilacion');
   if (document.getElementById('page-nenas').classList.contains('active'))      renderPortfolio('nenas');
   if (document.getElementById('page-viaje').classList.contains('active'))      renderViaje();
@@ -1636,12 +1654,12 @@ async function refreshPrices() {
 
 async function fetchMarketPrices() {
   const cats = currentMktTab === 'custom'
-    ? STATE.customTickers
+    ? STATE.customTickers.map(c => ({ t: c.ticker || c.t, name: c.name }))
     : (MARKET_CATS[currentMktTab] || []);
   if (!cats.length) return;
 
-  const tickers = cats.map(c => c.t || c.ticker);
-  const prices = await fetchFMPPrice(tickers);
+  const tickers = cats.map(c => c.t);
+  const prices = await fetchPriceBatch(tickers);
   Object.assign(STATE.prices, prices);
 
   const ts = new Date().toLocaleTimeString('es-AR', { hour:'2-digit', minute:'2-digit' });
@@ -1655,11 +1673,15 @@ async function fetchMarketPrices() {
 // PORTFOLIO CALCULATIONS
 // ═══════════════════════════════════════════════════════════
 function getAssetValue(asset) {
-  const p = STATE.prices[asset.ticker];
-  const usdPrice = p ? p.price : (asset.pars / (asset.ratio || 1)) / STATE.ccl;
+  // Try original ticker first, then mapped ticker
+  const mappedTicker = TICKER_MAP[asset.ticker] || asset.ticker;
+  const p = STATE.prices[asset.ticker] || STATE.prices[mappedTicker];
+  // Fallback: estimate USD price from ARS purchase price
+  const fallbackUSD = (asset.pars / (asset.ratio || 1)) / STATE.ccl;
+  const usdPrice = p ? p.price : fallbackUSD;
   const accEquiv = asset.nom / (asset.ratio || 1);
   const valUSD   = usdPrice * accEquiv;
-  const costUSD  = (asset.pars / (asset.ratio || 1)) * accEquiv;
+  const costUSD  = fallbackUSD * accEquiv;
   return {
     usdPrice,
     accEquiv,
@@ -1668,6 +1690,7 @@ function getAssetValue(asset) {
     gainUSD:    valUSD - costUSD,
     gainPct:    costUSD > 0 ? ((valUSD - costUSD) / costUSD * 100) : 0,
     changePct:  p ? p.changePct : null,
+    hasLivePrice: !!p,
   };
 }
 
@@ -1901,16 +1924,18 @@ async function fetchCCLWidget() {
   const el = document.getElementById('widget-usd');
   if (!el) return;
   try {
-    const res = await fetch(`${FMP_BASE}/quote/ARSUSD?apikey=${FMP_KEY}`);
-    const data = await res.json();
-    if (data && data[0] && data[0].price) {
-      const ccl = Math.round(1 / data[0].price);
+    const data = await fetchYahooPrice('ARSUSD=X');
+    if (data && data.price > 0) {
+      const ccl = Math.round(1 / data.price);
       STATE.ccl = ccl;
-      document.getElementById('sb-ccl-val').textContent = ccl.toLocaleString('es-AR');
+      const cclEl = document.getElementById('sb-ccl-val');
+      if (cclEl) cclEl.textContent = ccl.toLocaleString('es-AR');
       el.innerHTML = `
         <div style="font-family:var(--mono);font-size:28px;font-weight:700;color:var(--yw)">$${ccl.toLocaleString('es-AR')}</div>
-        <div style="font-size:12px;color:var(--tx2);margin-top:4px">ARS por USD · referencia FMP</div>
-        <div style="font-size:10px;color:var(--tx3);margin-top:2px;font-family:var(--mono)">Actualizado ahora</div>`;
+        <div style="font-size:12px;color:var(--tx2);margin-top:4px">ARS por USD · Yahoo Finance</div>
+        <div style="font-size:10px;color:var(--tx3);margin-top:2px;font-family:var(--mono)">Actualizado ${new Date().toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'})}</div>`;
+    } else {
+      el.innerHTML = `<div style="font-family:var(--mono);font-size:20px;color:var(--yw)">$${STATE.ccl.toLocaleString('es-AR')}</div><div style="font-size:11px;color:var(--tx3)">Último dato conocido</div>`;
     }
   } catch {
     el.innerHTML = '<div class="empty" style="padding:12px">Sin datos CCL</div>';
@@ -2191,7 +2216,12 @@ function renderPortfolioTable(tbodyId, assets, total, showTarget, port) {
         <td class="mono" style="color:var(--tx3)">${a.ratio || 1}:1</td>
         <td class="mono" style="color:var(--tx2)">${v.accEquiv.toFixed(4)}</td>
         <td class="mono" style="color:var(--tx3)">$${fmt(a.pars)}</td>
-        <td class="mono">$${v.usdPrice.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})} ${chgStr}</td>
+        <td class="mono">
+          $${v.usdPrice.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}
+          ${v.hasLivePrice
+            ? (v.changePct !== null ? `<span class="${v.changePct >= 0 ? 'up' : 'dn'}" style="font-size:10px"> ${v.changePct >= 0 ? '+' : ''}${v.changePct.toFixed(1)}%</span>` : '')
+            : '<span style="font-size:9px;color:var(--tx3)"> est.</span>'}
+        </td>
         <td class="mono">$${fmt(v.valUSD)}</td>
         <td class="mono ${v.gainUSD >= 0 ? 'up' : 'dn'}">${v.gainUSD >= 0 ? '+' : ''}$${fmt(Math.abs(v.gainUSD))} <span style="font-size:10px">(${v.gainPct >= 0 ? '+' : ''}${v.gainPct.toFixed(1)}%)</span></td>
         <td class="mono">${pct.toFixed(1)}%</td>
